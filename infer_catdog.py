@@ -1,21 +1,50 @@
 import os
 import json
-import argparse
 import boto3
 import numpy as np
 import requests
 from PIL import Image
+import warnings
 
-DEFAULT_ENDPOINT = "https://catdogclassificationdeployment-ml-demo.apps.corp1ai.elm.sa"
-DEFAULT_MODEL_NAME = "catdogclassificationdeployment"
+warnings.filterwarnings("ignore")
 
+# ============================
+# CONFIGURATION (EDIT HERE)
+# ============================
+
+# KServe external endpoint version 4 (accurate)
+# ENDPOINT = "https://classification-model-versions-v4-ml-demo.apps.corp1ai.elm.sa"
+# MODEL_NAME = "classification-model-versions-v4"
+# LABELS_KEY = "pets/resnet18/ovms/classification-model-v4/1/labels.json"
+
+# KServe external endpoint version 3 (accurate)
+# ENDPOINT = "https://classification-model-versions-v3-fixed-ml-demo.apps.corp1ai.elm.sa"
+# MODEL_NAME = "classification-model-versions-v3-fixed"
+# LABELS_KEY = "pets/resnet18/ovms/classification-model-v3/1/labels.json"
+
+# KServe external endpoint version 2 (NOT - accurate)
+ENDPOINT = "https://classification-model-versions-v2-fixedd-ml-demo.apps.corp1ai.elm.sa"
+MODEL_NAME = "classification-model-versions-v2-fixedd"
+LABELS_KEY = "pets/resnet18/ovms/classification-model-v2/1/labels.json"
+
+
+# MinIO config (labels)
 S3_ENDPOINT = "http://minio.minio.svc.cluster.local:9000"
 LABELS_BUCKET = "models"
-LABELS_KEY = "pets/resnet18/v3/1/labels.json"
+# LABELS_KEY = "pets/resnet18/ovms/classification-model-v4/1/labels.json"
 
+
+
+# Image to test (HARDCODED PATH)
+IMAGE_PATH = "/opt/app-root/src/mlops-pets/test_images/cat.jpg"
+
+# ImageNet normalization (must match training)
 MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(3, 1, 1)
-STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
+STD  = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
 
+# ============================
+# LOAD LABELS FROM MINIO
+# ============================
 
 def load_labels_from_minio() -> list:
     s3 = boto3.client(
@@ -27,20 +56,17 @@ def load_labels_from_minio() -> list:
     )
 
     obj = s3.get_object(Bucket=LABELS_BUCKET, Key=LABELS_KEY)
-    payload = obj["Body"].read().decode("utf-8")
-    data = json.loads(payload)
+    data = json.loads(obj["Body"].read().decode("utf-8"))
 
-    if isinstance(data, dict):
-        for k in ["classes", "labels", "class_names"]:
-            if k in data and isinstance(data[k], list):
-                return data[k]
-        raise ValueError(f"Unsupported labels.json dict format: {data}")
+    # Expected format: {"classes": ["cat", "dog"]}
+    if isinstance(data, dict) and "classes" in data:
+        return data["classes"]
 
-    if isinstance(data, list):
-        return data
+    raise ValueError(f"Unsupported labels.json format: {data}")
 
-    raise ValueError(f"Unsupported labels.json format: {type(data)}")
-
+# ============================
+# IMAGE PREPROCESSING
+# ============================
 
 def preprocess(image_path: str) -> np.ndarray:
     img = Image.open(image_path).convert("RGB")
@@ -50,25 +76,28 @@ def preprocess(image_path: str) -> np.ndarray:
     x = np.transpose(x, (2, 0, 1))
     x = (x - MEAN) / STD
     x = np.expand_dims(x, axis=0).astype(np.float32)
+
     return x
 
+# ============================
+# SOFTMAX
+# ============================
 
-def softmax(logits: np.ndarray) -> np.ndarray:
-    exps = np.exp(logits - np.max(logits))
-    return exps / np.sum(exps)
+def softmax(x: np.ndarray) -> np.ndarray:
+    e = np.exp(x - np.max(x))
+    return e / e.sum()
 
+# ============================
+# MAIN
+# ============================
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--image", required=True, help="Path to local image file")
-    ap.add_argument("--endpoint", default=DEFAULT_ENDPOINT, help="External route base URL")
-    ap.add_argument("--model", default=DEFAULT_MODEL_NAME, help="Model name in /v2/models/<name>")
-    args = ap.parse_args()
+    print("Using image:", IMAGE_PATH)
 
     labels = load_labels_from_minio()
     print("Loaded labels:", labels)
 
-    x = preprocess(args.image)
+    x = preprocess(IMAGE_PATH)
     print("Preprocess -> tensor shape:", x.shape, "dtype:", x.dtype)
 
     payload = {
@@ -82,32 +111,32 @@ def main():
         ]
     }
 
-    url = f"{args.endpoint}/v2/models/{args.model}/infer"
+    url = f"{ENDPOINT}/v2/models/{MODEL_NAME}/infer"
     r = requests.post(url, json=payload, timeout=120, verify=False)
 
     print("HTTP:", r.status_code)
     r.raise_for_status()
+
     resp = r.json()
 
-    out = None
-    for o in resp.get("outputs", []):
-        if o.get("name") == "logits":
-            out = o
+    logits = None
+    for out in resp.get("outputs", []):
+        if out.get("name") == "logits":
+            logits = np.array(out["data"], dtype=np.float32)
             break
-    if out is None:
-        out = resp["outputs"][0]
 
-    logits = np.array(out["data"], dtype=np.float32).reshape(1, -1)[0]
+    if logits is None:
+        raise RuntimeError("No logits found in response")
+
     probs = softmax(logits)
 
     pred_idx = int(np.argmax(probs))
-    pred_label = labels[pred_idx] if pred_idx < len(labels) else str(pred_idx)
+    pred_label = labels[pred_idx]
     confidence = float(probs[pred_idx])
 
     print("logits:", logits.tolist())
     print("probs :", probs.tolist())
     print(f"PREDICTION: {pred_label} (confidence={confidence:.4f})")
-
 
 if __name__ == "__main__":
     main()

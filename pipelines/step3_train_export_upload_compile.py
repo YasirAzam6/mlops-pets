@@ -31,7 +31,7 @@ def train_export_upload_pipeline():
     upload = save_onnx_to_minio(
         s3_endpoint="http://minio.minio.svc.cluster.local:9000",
         models_bucket="models",
-        model_prefix="pets/resnet18/v3/1",
+        model_prefix="pets/resnet18/ovms/classification-model-v4",
         onnx_model=export.outputs["onnx_model"],
         labels=export.outputs["labels"],
     )
